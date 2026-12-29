@@ -18,7 +18,7 @@ backfill:
           integration: apsystems_cloud_crawler
     start_date:
       name: Start date
-      description: First day (inclusive) to backfill.
+      description: First day (inclusive) to backfill. Moved to the plant activation date if it is earlier.
       required: true
       selector:
         date: {}

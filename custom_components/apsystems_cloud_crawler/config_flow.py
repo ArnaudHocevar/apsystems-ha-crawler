@@ -9,6 +9,7 @@ from homeassistant import config_entries
 from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
 from .api import (
@@ -17,6 +18,7 @@ from .api import (
     ApsystemsCloudCrawlerConnectionError,
 )
 from .const import (
+    CONF_ACTIVATION_DATE,
     CONF_BASE_URL,
     CONF_ENABLE_GENERATOR_SENSORS,
     CONF_SCAN_INTERVAL,
@@ -98,8 +100,9 @@ class ApsystemsCloudCrawlerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class ApsystemsCloudCrawlerOptionsFlow(config_entries.OptionsFlow):
-    """Options flow allowing the user to tune the polling interval and toggle
-    the (experimental, field-semantics-unconfirmed) generator sensors."""
+    """Options flow allowing the user to tune the polling interval, limit the
+    backfill to the plant's activation date, and toggle the (experimental,
+    field-semantics-unconfirmed) generator sensors."""
 
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
         self._config_entry = config_entry
@@ -130,6 +133,13 @@ class ApsystemsCloudCrawlerOptionsFlow(config_entries.OptionsFlow):
                 vol.Required(
                     CONF_ENABLE_GENERATOR_SENSORS, default=current_generator
                 ): bool,
+                # A suggested value, unlike a default, can be cleared again.
+                vol.Optional(
+                    CONF_ACTIVATION_DATE,
+                    description={
+                        "suggested_value": self._config_entry.options.get(CONF_ACTIVATION_DATE)
+                    },
+                ): selector.DateSelector(),
             }
         )
         return self.async_show_form(

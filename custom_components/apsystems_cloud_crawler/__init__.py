@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import date, timedelta
 
 import homeassistant.util.dt as dt_util
 import voluptuous as vol
@@ -20,6 +20,7 @@ from .api import (
     ApsystemsCloudCrawlerConnectionError,
 )
 from .const import (
+    CONF_ACTIVATION_DATE,
     CONF_BASE_URL,
     CONF_SCAN_INTERVAL,
     DEFAULT_BASE_URL,
@@ -52,6 +53,12 @@ BACKFILL_SERVICE_SCHEMA = vol.Schema(
         vol.Optional(ATTR_FORCE, default=False): cv.boolean,
     }
 )
+
+
+def _activation_date(entry: ConfigEntry) -> date | None:
+    """Return the first day the portal can have data for, or None if not set."""
+    value: str | None = entry.options.get(CONF_ACTIVATION_DATE)
+    return date.fromisoformat(value) if value else None
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -104,7 +111,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # nice-to-have: failures here must never block setup or affect the
     # primary sensors, so they are caught and logged rather than raised.
     try:
-        await async_backfill_statistics(hass, entry.entry_id, entry.title, client)
+        await async_backfill_statistics(
+            hass, entry.entry_id, entry.title, client, _activation_date(entry)
+        )
     except Exception:  # pylint: disable=broad-except
         _LOGGER.exception(
             "APSystems Cloud Crawler statistics backfill failed, continuing without it"
@@ -135,6 +144,14 @@ def _async_register_backfill_service(hass: HomeAssistant) -> None:
         end_date = call.data.get(ATTR_END_DATE, dt_util.now().date())
         if end_date < start_date:
             raise HomeAssistantError("end_date must not be before start_date")
+
+        activation_date = _activation_date(entry)
+        if activation_date is not None:
+            if end_date < activation_date:
+                raise HomeAssistantError(
+                    f"The plant was activated on {activation_date}, there is no earlier data"
+                )
+            start_date = max(start_date, activation_date)
 
         span_days = (end_date - start_date).days + 1
         if span_days > MANUAL_BACKFILL_MAX_DAYS:

@@ -38,6 +38,10 @@ MIN_SCAN_INTERVAL = 30
 # than the main 60s coordinator cycle to reduce load on the portal.
 SLOW_POLL_INTERVAL = timedelta(minutes=5)
 
+# The day the plant was activated on the portal. The backfill never asks for
+# earlier days, because the portal has nothing to return for them.
+CONF_ACTIVATION_DATE = "activation_date"
+
 CONF_ENABLE_GENERATOR_SENSORS = "enable_generator_sensors"
 DEFAULT_ENABLE_GENERATOR_SENSORS = False
 

@@ -347,12 +347,17 @@ async def _async_backfill_dates(
 
 
 async def async_backfill_statistics(
-    hass: HomeAssistant, entry_id: str, title: str, client: ApsystemsCloudCrawlerClient
+    hass: HomeAssistant,
+    entry_id: str,
+    title: str,
+    client: ApsystemsCloudCrawlerClient,
+    activation_date: date | None = None,
 ) -> None:
     """Backfill external statistics for the six daily energy counters.
 
     Walks backward from today for up to ``BACKFILL_MAX_DAYS`` days (or until
     the portal returns no usable data for a day, whichever is sooner),
+    never going back before ``activation_date`` and
     stopping early for any day already covered by existing statistics. Runs
     automatically on every config entry setup; see
     ``async_backfill_date_range`` for the user-invokable equivalent over an
@@ -361,6 +366,8 @@ async def async_backfill_statistics(
     today = datetime.now(UTC).date()
     last_known_by_key: dict[str, tuple[datetime, float] | None] = {}
     earliest_bound = today - timedelta(days=BACKFILL_MAX_DAYS - 1)
+    if activation_date is not None:
+        earliest_bound = max(earliest_bound, activation_date)
     start_date = today
     for de_key in DAILY_ENERGY_SENSORS:
         statistic_id = _statistic_id(entry_id, de_key)

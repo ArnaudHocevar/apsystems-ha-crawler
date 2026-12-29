@@ -17,6 +17,7 @@ from custom_components.apsystems_cloud_crawler.const import DAILY_ENERGY_SENSORS
 from custom_components.apsystems_cloud_crawler.statistics import (
     _statistic_id,
     async_backfill_date_range,
+    async_backfill_statistics,
 )
 
 
@@ -446,3 +447,21 @@ def test_statistic_id_is_always_valid_per_ha_rule():
                 f"{entry_id!r} is invalid per HA's own validator"
             )
 
+
+
+async def test_automatic_backfill_never_goes_before_the_activation_date() -> None:
+    """Without the limit, a first run would ask the portal for 7 days."""
+    client = AsyncMock()
+    client.async_get_power_on_current_day_batch.return_value = None
+    today = datetime.now(UTC).date()
+
+    with patch(
+        "custom_components.apsystems_cloud_crawler.statistics.get_last_statistics",
+        return_value={},
+    ):
+        await async_backfill_statistics(
+            FakeHass(), "entry123", "My Station", client, today - timedelta(days=1)
+        )
+
+    requested = [c.args[0] for c in client.async_get_power_on_current_day_batch.call_args_list]
+    assert requested == [f"{today - timedelta(days=1):%Y%m%d}", f"{today:%Y%m%d}"]

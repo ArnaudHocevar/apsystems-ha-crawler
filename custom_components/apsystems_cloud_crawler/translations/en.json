@@ -26,7 +26,11 @@
       "init": {
         "data": {
           "scan_interval": "Polling interval (seconds)",
-          "enable_generator_sensors": "Enable generator sensors (experimental, field meanings unconfirmed)"
+          "enable_generator_sensors": "Enable generator sensors (experimental, field meanings unconfirmed)",
+          "activation_date": "Plant activation date"
+        },
+        "data_description": {
+          "activation_date": "The day your plant was activated on the APsystems portal. History is never requested from before this day. Leave empty for no limit."
         }
       }
     },

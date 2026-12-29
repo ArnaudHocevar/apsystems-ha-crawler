@@ -78,6 +78,9 @@ After setup, click **Configure** on the integration to adjust:
   values and the daily energy counters. Default `60`, minimum `30` (the
   portal's own dashboard polls roughly this often; lower values are rejected
   to avoid hammering the portal).
+* **Plant activation date** — the day your plant was activated on the portal.
+  History is available from that day on, so the automatic and the manual
+  backfill never request earlier days. Leave it empty for no limit.
 * **Enable generator sensors** — off by default. Turn on only if your system
   has a generator and you want its telemetry exposed. Generator field
   semantics are the least confirmed of everything this integration exposes
@@ -332,9 +335,9 @@ Notes:
 
 ### Known limitations
 
-* The portal's day-level retention window for historical 5-minute data is
-  unverified; backfill may silently come up short for older gaps if the
-  portal has already discarded that day's detail.
+* The portal seems to keep historical 5-minute data from the plant's
+  activation date onward, but APsystems does not document this. Days it has
+  no data for are skipped.
 * `storageStatus`, battery strategy `mode`, and generator `status`/
   `work_status` codes are exposed as raw passthrough integers. Their
   semantic meaning (e.g. what `1` vs `2` means) has not been confirmed
