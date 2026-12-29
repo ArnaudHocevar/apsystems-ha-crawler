@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import date, timedelta
 
 import homeassistant.util.dt as dt_util
 import voluptuous as vol
@@ -14,12 +14,9 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
-from .api import (
-    ApsystemsCloudCrawlerAuthError,
-    ApsystemsCloudCrawlerClient,
-    ApsystemsCloudCrawlerConnectionError,
-)
+from .api import ApsystemsCloudCrawlerClient, ApsystemsCloudCrawlerError
 from .const import (
+    CONF_ACTIVATION_DATE,
     CONF_BASE_URL,
     CONF_SCAN_INTERVAL,
     DEFAULT_BASE_URL,
@@ -40,7 +37,7 @@ SERVICE_BACKFILL = "backfill"
 ATTR_CONFIG_ENTRY_ID = "config_entry_id"
 ATTR_START_DATE = "start_date"
 ATTR_END_DATE = "end_date"
-ATTR_FORCE = "force"
+ATTR_REBUILD = "rebuild"
 
 BACKFILL_SERVICE_SCHEMA = vol.Schema(
     {
@@ -49,9 +46,15 @@ BACKFILL_SERVICE_SCHEMA = vol.Schema(
         ),
         vol.Required(ATTR_START_DATE): cv.date,
         vol.Optional(ATTR_END_DATE): cv.date,
-        vol.Optional(ATTR_FORCE, default=False): cv.boolean,
+        vol.Optional(ATTR_REBUILD, default=False): cv.boolean,
     }
 )
+
+
+def _activation_date(entry: ConfigEntry) -> date | None:
+    """Return the first day the portal can have data for, or None if not set."""
+    value: str | None = entry.options.get(CONF_ACTIVATION_DATE)
+    return date.fromisoformat(value) if value else None
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -96,15 +99,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "client": client,
     }
 
-    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
-
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     # Backfill external statistics for the daily energy counters. This is a
     # nice-to-have: failures here must never block setup or affect the
     # primary sensors, so they are caught and logged rather than raised.
     try:
-        await async_backfill_statistics(hass, entry.entry_id, entry.title, client)
+        await async_backfill_statistics(
+            hass, entry.entry_id, entry.title, client, _activation_date(entry)
+        )
     except Exception:  # pylint: disable=broad-except
         _LOGGER.exception(
             "APSystems Cloud Crawler statistics backfill failed, continuing without it"
@@ -131,69 +134,49 @@ def _async_register_backfill_service(hass: HomeAssistant) -> None:
                 f"Unknown or not-loaded APSystems Cloud Crawler config entry: {entry_id}"
             )
 
-        start_date = call.data[ATTR_START_DATE]
-        end_date = call.data.get(ATTR_END_DATE, dt_util.now().date())
-        if end_date < start_date:
-            raise HomeAssistantError("end_date must not be before start_date")
+        rebuild: bool = call.data[ATTR_REBUILD]
+        today = dt_util.now().date()
+        start_date: date = call.data[ATTR_START_DATE]
+        # A rebuild deletes all history, so it always runs up to today.
+        end_date: date = today if rebuild else call.data.get(ATTR_END_DATE, today)
 
-        span_days = (end_date - start_date).days + 1
-        if span_days > MANUAL_BACKFILL_MAX_DAYS:
+        activation_date = _activation_date(entry)
+        if activation_date is not None:
+            start_date = max(start_date, activation_date)
+        if end_date < start_date:
+            raise HomeAssistantError(f"There are no days from {start_date} to {end_date}")
+
+        days = (end_date - start_date).days + 1
+        if activation_date is None and days > MANUAL_BACKFILL_MAX_DAYS:
             raise HomeAssistantError(
-                f"Requested range of {span_days} days exceeds the "
-                f"{MANUAL_BACKFILL_MAX_DAYS}-day safety cap for a single backfill "
-                "call; split the request into smaller ranges."
+                f"{days} days is more than the limit of {MANUAL_BACKFILL_MAX_DAYS}. "
+                "Set the plant activation date in the integration's options to lift it."
             )
 
-        client: ApsystemsCloudCrawlerClient = entry_data["client"]
-        force = call.data.get(ATTR_FORCE, False)
-        _LOGGER.info(
-            "Starting manual APSystems Cloud Crawler backfill for %s: %s to %s (%d day(s))%s",
-            entry.title,
-            start_date,
-            end_date,
-            span_days,
-            " [force overwrite]" if force else "",
-        )
+        _LOGGER.info("Backfilling %s to %s for %s", start_date, end_date, entry.title)
         try:
-            results = await async_backfill_date_range(
+            written = await async_backfill_date_range(
                 hass,
                 entry.entry_id,
                 entry.title,
-                client,
+                entry_data["client"],
                 start_date,
                 end_date,
                 pace_seconds=MANUAL_BACKFILL_PACE_SECONDS,
-                force=force,
+                rebuild=rebuild,
             )
-        except (ApsystemsCloudCrawlerAuthError, ApsystemsCloudCrawlerConnectionError) as err:
-            raise HomeAssistantError(f"APSystems Cloud Crawler backfill failed: {err}") from err
-        _LOGGER.info(
-            "Manual APSystems Cloud Crawler backfill for %s complete: %s", entry.title, results
-        )
-        if not any(results.values()):
-            _LOGGER.warning(
-                "Manual APSystems Cloud Crawler backfill for %s wrote 0 days for every "
-                "counter over %s to %s - this usually means the portal has "
-                "no data for that range (outside its retention window, or a "
-                "date before the EMA account/plant existed), not a failed "
-                "call. See earlier per-day warnings, if any, for details. "
-                "Also remember: this writes to a separate 'apsystems_cloud_crawler:...' "
-                "statistic distinct from the native sensor entities - see "
-                "the README's Energy dashboard section for which one to add "
-                "as your Energy source to see this history.",
-                entry.title,
-                start_date,
-                end_date,
+        except (ApsystemsCloudCrawlerError, ValueError) as err:
+            raise HomeAssistantError(f"Backfill failed, nothing was changed: {err}") from err
+        if not written:
+            raise HomeAssistantError(
+                "Nothing was written: these days are already stored, or the portal has no data for "
+                "them. To add days before the stored history, use the rebuild option."
             )
+        _LOGGER.info("Backfill for %s wrote %d hourly values", entry.title, written)
 
     hass.services.async_register(
         DOMAIN, SERVICE_BACKFILL, _async_handle_backfill, schema=BACKFILL_SERVICE_SCHEMA
     )
-
-
-async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Handle options update (e.g. scan_interval change) by reloading the entry."""
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

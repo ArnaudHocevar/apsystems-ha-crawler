@@ -35,10 +35,12 @@ wire format exactly.
 from __future__ import annotations
 
 import secrets
+from typing import cast
 from urllib.parse import quote
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding as asym_padding
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 # The site's RSA-2048 public key (X.509 SubjectPublicKeyInfo DER, base64).
@@ -53,11 +55,11 @@ EMA_PUBLIC_KEY_B64 = (
 )
 
 
-def _load_public_key():
+def _load_public_key() -> RSAPublicKey:
     import base64
 
     der = base64.b64decode(EMA_PUBLIC_KEY_B64)
-    return serialization.load_der_public_key(der)
+    return cast(RSAPublicKey, serialization.load_der_public_key(der))
 
 
 def generate_aes_key() -> str:
@@ -93,7 +95,7 @@ def aes_encrypt_hex(plaintext: str, key_str: str, iv_str: str) -> str:
     return ciphertext.hex()
 
 
-def rsa_encrypt_b64(plaintext: str, public_key=None) -> str:
+def rsa_encrypt_b64(plaintext: str, public_key: RSAPublicKey | None = None) -> str:
     """RSA PKCS1v1.5 encrypt ``plaintext`` with the EMA public key, base64-encoded."""
     import base64
 

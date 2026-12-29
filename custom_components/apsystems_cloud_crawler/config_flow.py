@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
+from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
 from .api import (
@@ -17,6 +19,7 @@ from .api import (
     ApsystemsCloudCrawlerConnectionError,
 )
 from .const import (
+    CONF_ACTIVATION_DATE,
     CONF_BASE_URL,
     CONF_ENABLE_GENERATOR_SENSORS,
     CONF_SCAN_INTERVAL,
@@ -38,21 +41,27 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 )
 
 
-async def _async_validate_login(
+async def _async_check_login(
     hass: HomeAssistant, username: str, password: str, base_url: str
-) -> None:
-    """Perform a real login to validate credentials, raising on failure.
+) -> dict[str, str]:
+    """Log in to the portal and return the form's errors, empty if it worked.
 
-    Uses a short-lived, dedicated aiohttp session (not the shared HA session)
-    so the validation's cookie jar can never leak into / collide with another
-    config entry's authenticated session.
+    Uses its own session, so that its cookies cannot log out a running entry.
     """
     session = async_create_clientsession(hass)
     try:
         client = ApsystemsCloudCrawlerClient(session, username, password, base_url=base_url)
         await client.async_login()
+    except ApsystemsCloudCrawlerAuthError:
+        return {"base": "invalid_auth"}
+    except ApsystemsCloudCrawlerConnectionError:
+        return {"base": "cannot_connect"}
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.exception("Unexpected error while checking the login")
+        return {"base": "unknown"}
     finally:
         await session.close()
+    return {}
 
 
 class ApsystemsCloudCrawlerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -62,7 +71,7 @@ class ApsystemsCloudCrawlerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             username = user_input[CONF_USERNAME]
@@ -72,22 +81,59 @@ class ApsystemsCloudCrawlerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(username)
             self._abort_if_unique_id_configured()
 
-            try:
-                await _async_validate_login(self.hass, username, password, base_url)
-            except ApsystemsCloudCrawlerAuthError:
-                errors["base"] = "invalid_auth"
-            except ApsystemsCloudCrawlerConnectionError:
-                errors["base"] = "cannot_connect"
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unexpected error validating APSystems Cloud Crawler credentials")
-                errors["base"] = "unknown"
-            else:
+            errors = await _async_check_login(self.hass, username, password, base_url)
+            if not errors:
                 return self.async_create_entry(
                     title=username, data={**user_input, CONF_BASE_URL: base_url}
                 )
 
         return self.async_show_form(
             step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Change the password from the integration's menu."""
+        return await self._async_change_password(
+            "reconfigure", self._get_reconfigure_entry(), user_input
+        )
+
+    async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
+        """Started by Home Assistant when the portal refuses the stored login."""
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Ask for the new password."""
+        return await self._async_change_password(
+            "reauth_confirm", self._get_reauth_entry(), user_input
+        )
+
+    async def _async_change_password(
+        self, step_id: str, entry: ConfigEntry, user_input: dict[str, Any] | None
+    ) -> ConfigFlowResult:
+        """Show the password form, and save the password once the portal accepts it.
+
+        The username cannot be changed: it identifies the entry, and another
+        account would mix two plants in the same sensors and history.
+        """
+        username = entry.data[CONF_USERNAME]
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            password = user_input[CONF_PASSWORD]
+            base_url = entry.data.get(CONF_BASE_URL, DEFAULT_BASE_URL)
+            errors = await _async_check_login(self.hass, username, password, base_url)
+            if not errors:
+                return self.async_update_reload_and_abort(
+                    entry, data_updates={CONF_PASSWORD: password}
+                )
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
+            description_placeholders={"username": username},
+            errors=errors,
         )
 
     @staticmethod
@@ -97,16 +143,17 @@ class ApsystemsCloudCrawlerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return ApsystemsCloudCrawlerOptionsFlow(config_entry)
 
 
-class ApsystemsCloudCrawlerOptionsFlow(config_entries.OptionsFlow):
-    """Options flow allowing the user to tune the polling interval and toggle
-    the (experimental, field-semantics-unconfirmed) generator sensors."""
+class ApsystemsCloudCrawlerOptionsFlow(config_entries.OptionsFlowWithReload):
+    """Options flow allowing the user to tune the polling interval, limit the
+    backfill to the plant's activation date, and toggle the (experimental,
+    field-semantics-unconfirmed) generator sensors."""
 
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
         self._config_entry = config_entry
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             scan_interval = user_input[CONF_SCAN_INTERVAL]
@@ -130,6 +177,13 @@ class ApsystemsCloudCrawlerOptionsFlow(config_entries.OptionsFlow):
                 vol.Required(
                     CONF_ENABLE_GENERATOR_SENSORS, default=current_generator
                 ): bool,
+                # A suggested value, unlike a default, can be cleared again.
+                vol.Optional(
+                    CONF_ACTIVATION_DATE,
+                    description={
+                        "suggested_value": self._config_entry.options.get(CONF_ACTIVATION_DATE)
+                    },
+                ): selector.DateSelector(),
             }
         )
         return self.async_show_form(

@@ -1,0 +1,20 @@
+# Configuration for the secret scan in .github/workflows/secret-scan.yml.
+# The standard Gitleaks rules apply, plus the one below.
+[extend]
+useDefault = true
+
+# The standard rules only match passwords made of letters, digits and "_.=-".
+# This rule also finds passwords that contain symbols.
+[[rules]]
+id = "hardcoded-password"
+description = "Password written directly in a file"
+regex = '''(?i)passw(?:or)?d["']?\s*[:=]\s*["']([^"'\s]{8,})["']'''
+entropy = 3
+keywords = ["password", "passwd"]
+
+[[allowlists]]
+description = "Placeholders and made-up keys that protect nothing"
+paths = [
+  '''^tests/live_credentials\.sample\.json$''',
+  '''^tests/test_crypto\.py$''',
+]

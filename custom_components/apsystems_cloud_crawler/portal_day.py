@@ -8,8 +8,7 @@ direction depending on the timezone offset between the portal and this
 install - anything that needs to reason about day boundaries should ask
 "what day does the portal itself think this reading belongs to?" by
 reading the date portion straight out of its own ``lastReportTime``
-string. Used by both daily_energy_monitor.py (diagnostics) and
-lifetime_energy.py (synthesized lifetime counters).
+string. Used by daily_energy_monitor.py (diagnostics).
 """
 from __future__ import annotations
 

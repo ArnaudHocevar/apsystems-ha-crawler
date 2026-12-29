@@ -1,11 +1,8 @@
 """Diagnostic logging for the six daily energy counters (DE0-DE5).
 
-This integration's native sensors for these counters are plain
-``total_increasing`` entities (see sensor.py's ``DAILY_ENERGY_DESCRIPTIONS``).
-That state class is *designed* to handle a counter decreasing: Home
-Assistant's recorder treats a lower reading as the start of a fresh
-accumulation baseline, which is exactly the behaviour a genuine portal day
-rollover (flush to 0, or near it) needs - no special handling required.
+This module only logs. Keeping short-lived drops away from the sensors is
+done separately, in hold_drop.py. The values seen here are the portal's own,
+before that step.
 
 What is worth watching for is a decrease that *doesn't* look like a clean
 rollover, or any other internally-inconsistent reading (e.g. a counter

@@ -67,8 +67,18 @@ configuration.
   region-specific or white-labelled portal) that mirrors the same dashboard
   API; most users should leave it at the default.
 
-Credentials are stored in the config entry (Home Assistant's standard
-encrypted storage), the same as any other cloud-polling integration.
+Credentials are stored in Home Assistant's own configuration storage, as for
+any other integration. That storage is **not encrypted**, so protect your
+Home Assistant files and backups.
+
+### Changing the password
+
+After changing your password on the portal, open the integration's three-dot
+menu and choose **Reconfigure**. If the portal refuses the stored password,
+Home Assistant also asks for the new one by itself. The new password is saved
+only once the portal accepts it. Sensors and history are kept.
+
+To use another portal account, add the integration again.
 
 ### Options
 
@@ -78,6 +88,9 @@ After setup, click **Configure** on the integration to adjust:
   values and the daily energy counters. Default `60`, minimum `30` (the
   portal's own dashboard polls roughly this often; lower values are rejected
   to avoid hammering the portal).
+* **Plant activation date** — the day your plant was activated on the portal.
+  History is available from that day on, so the automatic and the manual
+  backfill never request earlier days. Leave it empty for no limit.
 * **Enable generator sensors** — off by default. Turn on only if your system
   has a generator and you want its telemetry exposed. Generator field
   semantics are the least confirmed of everything this integration exposes
@@ -120,26 +133,20 @@ when the portal starts a new accumulation period. **This integration never
 adds these sensors to your Energy dashboard configuration for you** — add
 whichever ones you want yourself under **Settings → Dashboards → Energy**.
 
-> **Prefer the "Lifetime" companion sensors below for your Energy
-> dashboard sources.** A sensor that never resets avoids a subtle failure
-> mode of these daily ones: if Home Assistant samples a counter right
-> before the portal's own day rollover lands, the Energy dashboard's
-> day-boundary value can be yesterday's stale peak instead of the new
-> day's near-zero baseline, skewing that day's figures. See "Daily
-> rollover diagnostics" below for the full explanation, and "Sensors —
-> lifetime" for what each counter's never-resetting equivalent is called.
+#### Midnight reset
+
+Just after midnight the portal can reset these counters, return yesterday's
+totals for a few minutes, and then reset them again. Home Assistant would
+count the returning totals as new energy. To prevent this, a counter that
+drops keeps its previous value until the drop has lasted 10 minutes.
+
+As a result, the "Today" sensors go back to zero about 10 to 15 minutes after
+midnight. This does not affect the Energy dashboard. The lifetime sensors
+below use the same rule, so either kind can be used as an energy source.
 
 #### Daily rollover diagnostics
 
-Home Assistant's `total_increasing` state class is designed to handle a
-counter decreasing: when a lower reading is seen, the recorder starts a
-fresh accumulation baseline from that point instead of treating it as a
-drop in usage. That is exactly what should happen when the portal rolls
-over to a new day (flush to 0, or near it), so **this integration does
-not withhold, rewrite, or otherwise filter any of these six values** —
-whatever the portal reports is what gets published, every poll.
-
-What this integration does add is diagnostic logging. The portal's own
+The integration logs every drop that the portal reports. The portal's own
 day boundary is not guaranteed to land on Home Assistant's local midnight
 (e.g. the portal may roll over on a UTC day boundary while HA runs in
 CET), and it has occasionally been observed to report a transient,
@@ -199,17 +206,15 @@ Energy dashboard ever looks skewed around day boundaries.
 The portal only reports a genuine, never-resetting lifetime total for
 solar production and consumption. For the other four daily counters
 (battery charge/discharge, grid import/export) this integration
-reconstructs an equivalent itself: each ~60s poll, it adds the counter's
-positive delta since the last poll onto a running total that is restored
-across Home Assistant restarts and never reset. A decrease is never
-simply subtracted — it is checked against the portal's own self-reported
-`lastReportTime` date (the same signal used by the diagnostics above): if
-that date advanced, the drop is treated as a genuine rollover and the new
-day's progress-so-far is folded in; if it didn't, the drop is held as a
-suspected glitch (so a same-poll recovery isn't double-counted) and only
-force-accepted as a new baseline if it persists for more than 15 minutes
-straight. This logic only ever adds to its own independent sensors — it
-never reads back or alters the daily counters above.
+reconstructs an equivalent itself. On each poll it adds what the counter
+gained to a running total, which is kept across Home Assistant restarts.
+When the counter drops for more than 10 minutes, the new day has started and
+the counter's full new value is added, so no energy is lost. A drop of less
+than 10% is treated as a correction by the portal and adds nothing.
+
+One limit remains: if Home Assistant is stopped over midnight and the new
+day's counter is already higher than the last value it saw, only the
+difference is added.
 
 ### Binary sensors
 
@@ -278,10 +283,11 @@ On startup, the integration checks the last known timestamp for each of
 these six external statistics and, if there's a gap (e.g. first install, or
 Home Assistant was offline), fetches up to 7 days of history from the
 portal (5-minute intervals aggregated into hourly points, as above) to fill
-it in. If the portal returns no usable data
-for a given day (its retention window for historical data is not publicly
-documented), the backward backfill loop simply stops early rather than
-erroring.
+it in. Days without portal data are skipped, and the current hour is added
+once it is complete.
+
+The portal reports the plant's local time, and the integration assumes that
+Home Assistant uses the same time zone.
 
 ### Manual backfill service (`apsystems_cloud_crawler.backfill`)
 
@@ -311,38 +317,37 @@ Notes:
 * It fetches one day's data at a time (shared across all six counters, not
   once per counter) and pauses briefly between days so a long range
   doesn't hammer the portal.
-* A day with no usable response (outside the portal's retention window) is
-  logged as a warning and skipped; the rest of the requested range still
-  runs.
-* A single call is capped at 400 days to avoid an unbounded, accidental
-  multi-year request; split a longer range into multiple calls if needed.
-* **`force` option**: by default, the service only writes *new* hours
-  that aren't already covered by a previously-written statistic point for
-  that counter — requesting a range that's entirely older than the most
-  recent point already on file is a silent no-op (nothing to resume into).
-  Turn on `force: true` to actually (re)write such a range — use it to (a)
-  fill in older history discovered *after* a more recent backfill already
-  ran, or (b) self-heal a statistic point you suspect was written
-  incorrectly by an older version of this integration (e.g. after
-  upgrading to a release that fixes a backfill bug — the fix only applies
-  to newly-written points, never retroactively corrects what's already in
-  the database). Forcing causes a one-time cumulative-total discontinuity
-  at the edge of the overwritten range; the hourly energy values
-  themselves (what the Energy dashboard's bars show) are unaffected.
-  ```yaml
-  action: apsystems_cloud_crawler.backfill
-  data:
-    config_entry_id: <your config entry id>
-    start_date: "2026-10-07"
-    end_date: "2026-10-07"
-    force: true
-  ```
+* A day without portal data is logged as a warning and skipped. If the
+  download fails, nothing is written or deleted.
+* A single call is limited to 400 days, unless the plant activation date is
+  set in the options.
+* Without `rebuild`, only hours after the last stored one are written.
+
+#### Rebuilding the history
+
+`rebuild: true` deletes all backfilled history and writes it again from
+`start_date` up to today. Use it:
+
+* **once after updating from version 0.1.0**, which stored the history several
+  hours off (7 hours too early in France in winter);
+* to add days from before the history already stored.
+
+History from before `start_date` is lost, so use the plant's activation date to
+get everything. This takes a little over one second per day.
+
+```yaml
+action: apsystems_cloud_crawler.backfill
+data:
+  config_entry_id: <your config entry id>
+  start_date: "2026-01-01"
+  rebuild: true
+```
 
 ### Known limitations
 
-* The portal's day-level retention window for historical 5-minute data is
-  unverified; backfill may silently come up short for older gaps if the
-  portal has already discarded that day's detail.
+* The portal seems to keep historical 5-minute data from the plant's
+  activation date onward, but APsystems does not document this. Days it has
+  no data for are skipped.
 * `storageStatus`, battery strategy `mode`, and generator `status`/
   `work_status` codes are exposed as raw passthrough integers. Their
   semantic meaning (e.g. what `1` vs `2` means) has not been confirmed
@@ -363,6 +368,9 @@ pip install homeassistant  # custom_components/apsystems_cloud_crawler/__init__.
 pytest tests/ -q
 ```
 
+`ruff check .` and `mypy` must also pass. Type checking is strict (see
+`mypy.ini`).
+
 The crypto (RSA/AES login payload construction, including the tricky
 double-URL-encoding quirk described in the inline comments of
 `crypto.py`), the JSON-parsing/data-model logic, and a couple of
@@ -373,19 +381,17 @@ run in any normal test invocation / CI.
 There is also `tests/test_integration_live.py`, marked
 `@pytest.mark.integration` and **skipped by default** (it never runs in a
 plain `pytest tests/` invocation or CI). It exercises the full login
-handshake and all portal endpoints against the real EMA site using a
-development/test account. To run it, opt in explicitly:
+handshake and all portal endpoints against the real EMA site. It needs a real
+login, read from a file that git ignores:
 
 ```bash
+cp tests/live_credentials.sample.json tests/live_credentials.json
+# fill in your username and password in tests/live_credentials.json
 RUN_APSYSTEMS_INTEGRATION_TEST=1 pytest tests/test_integration_live.py -v -s
 ```
 
-The credentials in that file are for a throwaway development/test account
-only, intentionally kept there (and nowhere else in the codebase) so this
-one manual validation path is reproducible; **a real user always supplies
-their own credentials through the Config Flow UI** and nothing in normal
-integration code paths ever reads from that file or an environment
-variable for credentials.
+Never put a real login in a file that git tracks. The "Secret scan" workflow
+checks every commit for passwords, tokens and keys, and fails if it finds one.
 
 ## License
 

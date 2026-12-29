@@ -6,8 +6,7 @@ backfill:
     installing the integration (to cover history from before it was ever
     active) or any time a gap is suspected. Does not require restarting
     Home Assistant or waiting for the automatic startup gap-fill. Days
-    outside the EMA portal's retention window are skipped with a logged
-    warning rather than aborting the whole range.
+    without portal data are skipped. If the download fails, nothing changes.
   fields:
     config_entry_id:
       name: Config entry
@@ -18,28 +17,24 @@ backfill:
           integration: apsystems_cloud_crawler
     start_date:
       name: Start date
-      description: First day (inclusive) to backfill.
+      description: First day (inclusive) to backfill. Moved to the plant activation date if it is earlier.
       required: true
       selector:
         date: {}
     end_date:
       name: End date
-      description: Last day (inclusive) to backfill. Defaults to today if omitted.
+      description: Last day (inclusive) to backfill. Defaults to today if omitted. Ignored for a rebuild.
       required: false
       selector:
         date: {}
-    force:
-      name: Force overwrite
+    rebuild:
+      name: Rebuild history
       description: >-
-        Re-write statistic points even for days already covered by
-        previously-backfilled data, instead of only filling in new days.
-        Use this to fill in older history after a more recent backfill
-        already ran (normally skipped as a no-op), or to self-heal a
-        statistic point you suspect was written incorrectly by an older
-        version of this integration. Causes a one-time cumulative-total
-        discontinuity at the edge of the overwritten range; the hourly
-        energy values themselves (what the Energy dashboard bars show) are
-        unaffected. Defaults to off.
+        Delete all backfilled history, then write it again from the start date
+        up to today. Use this once after updating from a version that stored
+        the history at the wrong hours, or to add days before the ones already
+        stored. History from before the start date is lost, so choose the plant
+        activation date to get everything. Sensors are not affected.
       required: false
       default: false
       selector:

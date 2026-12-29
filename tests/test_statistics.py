@@ -1,228 +1,236 @@
-"""Unit tests for statistics.py: the shared range-backfill core used by both
-the automatic startup gap-fill and the apsystems_cloud_crawler.backfill service.
+"""Tests for the history backfill (statistics.py).
 
-These tests mock the recorder statistics functions and the API client's
-day-batch fetch, so no real network or Home Assistant recorder instance is
-needed.
+The recorder is replaced by a fake that remembers what was written, and the
+portal by a fake that encodes its times as described in ``_hour_start``.
 """
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta
-from unittest.mock import AsyncMock, patch
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta, timezone
+from typing import Any
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
+import homeassistant.util.dt as dt_util
 import pytest
 from homeassistant.components.recorder.statistics import valid_statistic_id
 
-from custom_components.apsystems_cloud_crawler.const import DAILY_ENERGY_SENSORS
+from custom_components.apsystems_cloud_crawler import statistics
+from custom_components.apsystems_cloud_crawler.const import (
+    DAILY_ENERGY_BATCH_FIELDS,
+    DAILY_ENERGY_SENSORS,
+)
 from custom_components.apsystems_cloud_crawler.statistics import (
+    _hour_start,
     _statistic_id,
     async_backfill_date_range,
+    async_backfill_statistics,
 )
 
-
-def _make_batch(start_value: float, day_offset: int = 0) -> dict:
-    """Build a fake getSystemPowerOnCurrentDayBatch response with 2 intervals
-    in 2 different hours (so _build_day_statistics's hourly aggregation
-    produces 2 distinct hourly points, not 1).
-
-    ``day_offset`` shifts the (fake) interval timestamps by whole days so
-    that batches for different calendar days don't collide when compared
-    against a previous day's last-written timestamp.
-    """
-    base_dt = datetime(2026, 1, 1, 10, 0, tzinfo=UTC) + timedelta(
-        days=day_offset
-    )
-    base = int(base_dt.timestamp() * 1000)
-    second_hour = base + 3_600_000  # exactly 1 hour later, still top-of-hour
-    return {
-        "time": [base, second_hour],
-        "dischargeEnergy": [f"{start_value:.3f}", f"{start_value:.3f}"],
-        "chargeEnergy": [f"{start_value:.3f}", f"{start_value:.3f}"],
-        "producedEnergy": [f"{start_value:.3f}", f"{start_value:.3f}"],
-        "consumedEnergy": [f"{start_value:.3f}", f"{start_value:.3f}"],
-        "exportedEnergy": [f"{start_value:.3f}", f"{start_value:.3f}"],
-        "importedEnergy": [f"{start_value:.3f}", f"{start_value:.3f}"],
-    }
+PARIS = ZoneInfo("Europe/Paris")
+SOLAR = _statistic_id("entry123", "DE2")
+NOV_1, NOV_2, NOV_3 = date(2026, 11, 1), date(2026, 11, 2), date(2026, 11, 3)
 
 
-class FakeHass:
-    """Minimal stand-in for HomeAssistant: just runs the executor job inline."""
+def portal_time(local: datetime) -> int:
+    """Encode a local time as the portal does: as if it were UTC+8, whatever its time zone."""
+    return int(local.replace(tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
 
-    async def async_add_executor_job(self, func, *args):
+
+class FakePortal:
+    """Returns 0.1 kWh for each 5 minutes up to ``now``, i.e. 1.2 kWh per hour."""
+
+    def __init__(self, now: datetime, missing: tuple[date, ...] = ()) -> None:
+        self.now = now.replace(tzinfo=None)
+        self.missing = missing
+        self.requested: list[date] = []
+
+    async def async_get_power_on_current_day_batch(self, day: str) -> dict[str, Any] | None:
+        midnight = datetime.strptime(day, "%Y%m%d")  # noqa: DTZ007
+        self.requested.append(midnight.date())
+        if midnight.date() in self.missing:
+            return None
+        times = [midnight + timedelta(minutes=5 * i) for i in range(288)]
+        times = [t for t in times if t < self.now]
+        return {"time": [portal_time(t) for t in times]} | {
+            fields["series"]: ["0.1"] * len(times) for fields in DAILY_ENERGY_BATCH_FIELDS.values()
+        }
+
+
+class FakeRecorder:
+    """Keeps the hourly points of each statistic in memory."""
+
+    def __init__(self) -> None:
+        self.points: dict[str, dict[datetime, Any]] = {}
+
+    async def async_add_executor_job(self, func: Callable[..., Any], *args: Any) -> Any:
         return func(*args)
 
+    def async_clear_statistics(self, statistic_ids: list[str]) -> None:
+        for statistic_id in statistic_ids:
+            self.points.pop(statistic_id, None)
 
-@pytest.mark.asyncio
-async def test_backfill_date_range_skips_missing_day_and_continues():
-    """A day with no usable batch response is skipped (not an abort), and
-    the other days in the range are still backfilled for every DE key."""
-    hass = FakeHass()
-    client = AsyncMock()
+    def add(self, _hass: Any, metadata: Any, points: list[Any]) -> None:
+        stored = self.points.setdefault(metadata["statistic_id"], {})
+        stored.update({point["start"]: point for point in points})
 
-    # Day 1 and day 3 return usable data; day 2 (the middle day) returns
-    # None, simulating a date outside the portal's retention window.
-    client.async_get_power_on_current_day_batch.side_effect = [
-        _make_batch(1.0, day_offset=0),
-        None,
-        _make_batch(2.0, day_offset=2),
-    ]
-
-    with patch(
-        "custom_components.apsystems_cloud_crawler.statistics.get_last_statistics",
-        return_value={},
-    ), patch(
-        "custom_components.apsystems_cloud_crawler.statistics.async_add_external_statistics"
-    ) as mock_add_stats, patch(
-        "custom_components.apsystems_cloud_crawler.statistics.asyncio.sleep",
-        new_callable=AsyncMock,
-    ) as mock_sleep:
-        results = await async_backfill_date_range(
-            hass,
-            "entry123",
-            "My Station",
-            client,
-            date(2026, 1, 1),
-            date(2026, 1, 3),
-            pace_seconds=0.5,
-        )
-
-    # 3 days requested -> 3 fetch calls, one per day, regardless of DE key
-    # count (the batch endpoint returns all six series in one response).
-    assert client.async_get_power_on_current_day_batch.call_count == 3
-
-    # Every DE key should have exactly 2 days written (day 1 and day 3; day
-    # 2 skipped).
-    assert set(results.keys()) == set(DAILY_ENERGY_SENSORS.keys())
-    for de_key, days_written in results.items():
-        assert days_written == 2, f"{de_key} expected 2 days written, got {days_written}"
-
-    # One async_add_external_statistics call per (day-with-data, DE key):
-    # 2 days * 6 keys = 12.
-    assert mock_add_stats.call_count == 2 * len(DAILY_ENERGY_SENSORS)
-
-    # Pacing: sleep is called between each day except after the last one,
-    # i.e. 2 times for a 3-day range.
-    assert mock_sleep.call_count == 2
-    mock_sleep.assert_called_with(0.5)
+    def last(self, _hass: Any, _count: int, statistic_id: str, *_: Any) -> dict[str, Any]:
+        if not (stored := self.points.get(statistic_id)):
+            return {}
+        start = max(stored)
+        end = (start + timedelta(hours=1)).timestamp()
+        return {statistic_id: [{"end": end, "sum": stored[start]["sum"]}]}
 
 
-@pytest.mark.asyncio
-async def test_backfill_date_range_continues_cumulative_sum_from_last_known():
-    """When a prior statistic point exists, the running sum continues from
-    it (not from zero), and the already-covered hour is not re-written nor
-    double-counted into the running sum of later hours."""
-    hass = FakeHass()
-    client = AsyncMock()
-    client.async_get_power_on_current_day_batch.return_value = _make_batch(1.0)
-
-    statistic_id = _statistic_id("entry123", "DE2")
-    # Last known point covers the day's first hour (10:00-11:00 UTC); its
-    # "end" (11:00) is exactly the start of the batch's second interval.
-    last_end = datetime(2026, 1, 1, 11, 0, tzinfo=UTC)
-
-    def fake_get_last_statistics(hass_arg, count, stat_id, convert, types):
-        if stat_id == statistic_id:
-            return {stat_id: [{"end": last_end.timestamp(), "sum": 10.0, "state": 1.0}]}
-        return {}
-
-    with patch(
-        "custom_components.apsystems_cloud_crawler.statistics.get_last_statistics",
-        side_effect=fake_get_last_statistics,
-    ), patch(
-        "custom_components.apsystems_cloud_crawler.statistics.async_add_external_statistics"
-    ) as mock_add_stats, patch(
-        "custom_components.apsystems_cloud_crawler.statistics.asyncio.sleep",
-        new_callable=AsyncMock,
+@pytest.fixture
+def recorder() -> Iterator[FakeRecorder]:
+    """Set Home Assistant to Paris time, with an empty fake recorder."""
+    fake = FakeRecorder()
+    previous = dt_util.get_default_time_zone()
+    dt_util.set_default_time_zone(PARIS)
+    with (
+        patch.object(statistics, "get_instance", return_value=fake),
+        patch.object(statistics, "get_last_statistics", fake.last),
+        patch.object(statistics, "async_add_external_statistics", fake.add),
     ):
-        results = await async_backfill_date_range(
-            hass,
-            "entry123",
-            "My Station",
-            client,
-            date(2026, 1, 1),
-            date(2026, 1, 1),
-            pace_seconds=0,
-        )
-
-    assert results["DE2"] == 1  # only the new (second) hour gets written
-
-    de2_calls = [
-        call
-        for call in mock_add_stats.call_args_list
-        if call.args[1]["statistic_id"] == statistic_id
-    ]
-    assert len(de2_calls) == 1
-    written_points = de2_calls[0].args[2]
-    # Only the second hour (11:00) is written - the already-covered first
-    # hour (10:00) must not reappear.
-    assert len(written_points) == 1
-    assert written_points[0]["start"] == last_end
-    # The running sum must continue from the prior known sum (10.0) plus
-    # only the *new* hour's delta (1.0), not double-counting the
-    # already-recorded first hour's delta on top of it.
-    assert written_points[0]["sum"] == pytest.approx(11.0)
+        yield fake
+    dt_util.set_default_time_zone(previous)
 
 
-@pytest.mark.asyncio
-async def test_build_day_statistics_aggregates_five_minute_intervals_into_hours():
-    """Multiple 5-minute-interval deltas within the same hour are summed
-    into a single hourly StatisticData point (HA's external statistics API
-    only accepts top-of-the-hour timestamps)."""
-    from custom_components.apsystems_cloud_crawler.statistics import _build_day_statistics
-
-    hour = datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
-    times = [
-        int((hour + timedelta(minutes=5 * i)).timestamp() * 1000) for i in range(12)
-    ]
-    batch = {
-        "time": times,
-        "dischargeEnergy": ["0.1"] * 12,
-        "chargeEnergy": ["0.1"] * 12,
-        "producedEnergy": ["0.1"] * 12,
-        "consumedEnergy": ["0.1"] * 12,
-        "exportedEnergy": ["0.1"] * 12,
-        "importedEnergy": ["0.1"] * 12,
-    }
-
-    points, running_sum = _build_day_statistics(batch, "DE2", running_sum=5.0)
-
-    assert len(points) == 1
-    assert points[0]["start"] == hour
-    assert points[0]["state"] == pytest.approx(1.2)  # 12 * 0.1
-    assert points[0]["sum"] == pytest.approx(6.2)  # 5.0 + 1.2
-    assert running_sum == pytest.approx(6.2)
-
-
-@pytest.mark.asyncio
-async def test_backfill_date_range_all_days_missing_returns_zero_for_all_keys():
-    """If the portal never returns usable data for the whole range, every
-    DE key reports zero days written and nothing is passed to
-    async_add_external_statistics."""
-    hass = FakeHass()
-    client = AsyncMock()
-    client.async_get_power_on_current_day_batch.return_value = None
-
-    with patch(
-        "custom_components.apsystems_cloud_crawler.statistics.get_last_statistics",
-        return_value={},
-    ), patch(
-        "custom_components.apsystems_cloud_crawler.statistics.async_add_external_statistics"
-    ) as mock_add_stats, patch(
-        "custom_components.apsystems_cloud_crawler.statistics.asyncio.sleep",
-        new_callable=AsyncMock,
+@contextmanager
+def at(now: datetime) -> Iterator[None]:
+    """Make Home Assistant's clock show the given time."""
+    with (
+        patch.object(dt_util, "utcnow", return_value=now.astimezone(UTC)),
+        patch.object(dt_util, "now", return_value=now),
     ):
-        results = await async_backfill_date_range(
-            hass,
-            "entry123",
-            "My Station",
-            client,
-            date(2026, 1, 1),
-            date(2026, 1, 2),
-            pace_seconds=0,
+        yield
+
+
+async def backfill(
+    now: datetime, start: date, end: date, *, missing: tuple[date, ...] = (), rebuild: bool = False
+) -> int:
+    """Run a backfill at the given local time."""
+    with at(now):
+        return await async_backfill_date_range(
+            None, "entry123", "S", FakePortal(now, missing), start, end, rebuild=rebuild
         )
 
-    assert all(days == 0 for days in results.values())
-    mock_add_stats.assert_not_called()
+
+@pytest.mark.parametrize(
+    ("day", "time_zone", "utc_hour"),
+    [
+        (date(2026, 9, 20), "Europe/Paris", 10),  # The three dates of issue 7.
+        (date(2026, 10, 28), "Europe/Paris", 11),
+        (date(2026, 11, 30), "Europe/Paris", 11),
+        (date(2026, 11, 30), "America/New_York", 17),
+        (date(2026, 11, 30), "Australia/Sydney", 1),
+    ],
+)
+def test_noon_at_the_plant_is_stored_at_noon(day: date, time_zone: str, utc_hour: int) -> None:
+    noon = portal_time(datetime(day.year, day.month, day.day, 12, tzinfo=UTC))
+    with patch.object(dt_util, "get_default_time_zone", return_value=ZoneInfo(time_zone)):
+        stored = _hour_start(noon, day)
+    assert stored == datetime(day.year, day.month, day.day, utc_hour, tzinfo=UTC)
+
+
+def test_midnight_at_the_end_belongs_to_the_day_that_ends(recorder: FakeRecorder) -> None:
+    end_of_day = portal_time(datetime(2026, 11, 2, tzinfo=PARIS))
+    assert _hour_start(end_of_day, NOV_1) == datetime(2026, 11, 1, 22, tzinfo=UTC)
+
+
+def test_another_time_encoding_is_refused(recorder: FakeRecorder) -> None:
+    real_utc = datetime(2026, 11, 1, 20, tzinfo=UTC).timestamp() * 1000
+    with pytest.raises(ValueError, match="not within"):
+        _hour_start(real_utc, NOV_1)
+
+
+async def test_total_continues_over_a_day_without_data(recorder: FakeRecorder) -> None:
+    now = datetime(2026, 11, 4, 12, tzinfo=PARIS)
+    await backfill(now, NOV_1, NOV_3, missing=(NOV_2,))
+    stored = recorder.points[SOLAR]
+    assert len(recorder.points) == 6
+    assert len(stored) == 48
+    assert stored[max(stored)]["sum"] == pytest.approx(48 * 1.2)
+
+
+async def test_restart_in_the_middle_of_an_hour_loses_nothing(recorder: FakeRecorder) -> None:
+    """The unfinished hour is left out, then written in full by the next run."""
+    await backfill(datetime(2026, 11, 1, 10, 20, tzinfo=PARIS), NOV_1, NOV_1)
+    assert max(recorder.points[SOLAR]) == datetime(2026, 11, 1, 8, tzinfo=UTC)
+
+    await backfill(datetime(2026, 11, 2, 12, tzinfo=PARIS), NOV_1, NOV_1)
+    stored = recorder.points[SOLAR]
+    assert len(stored) == 24
+    assert all(point["state"] == pytest.approx(1.2) for point in stored.values())
+    assert stored[max(stored)]["sum"] == pytest.approx(24 * 1.2)
+
+
+async def test_rebuild_replaces_everything(recorder: FakeRecorder) -> None:
+    now = datetime(2026, 11, 4, 12, tzinfo=PARIS)
+    await backfill(now, NOV_2, NOV_3)
+    assert await backfill(now, NOV_1, NOV_1) == 0  # Older days need a rebuild.
+
+    await backfill(now, NOV_1, NOV_3, rebuild=True)
+    stored = recorder.points[SOLAR]
+    assert len(stored) == 72
+    assert stored[max(stored)]["sum"] == pytest.approx(72 * 1.2)
+
+
+async def test_failed_rebuild_keeps_the_history(recorder: FakeRecorder) -> None:
+    now = datetime(2026, 11, 4, 12, tzinfo=PARIS)
+    await backfill(now, NOV_1, NOV_3)
+    await backfill(now, NOV_1, NOV_1, missing=(NOV_1,), rebuild=True)
+    assert len(recorder.points[SOLAR]) == 72
+
+
+async def test_clocks_going_back_keep_the_total_of_the_day(recorder: FakeRecorder) -> None:
+    day = date(2026, 10, 25)
+    await backfill(datetime(2026, 11, 4, tzinfo=PARIS), day, day)
+    stored = recorder.points[SOLAR]
+    assert stored[max(stored)]["sum"] == pytest.approx(24 * 1.2)
+
+
+async def test_half_hour_time_zone_loses_nothing_at_midnight(recorder: FakeRecorder) -> None:
+    india = ZoneInfo("Asia/Kolkata")
+    dt_util.set_default_time_zone(india)
+    await backfill(datetime(2026, 11, 4, tzinfo=india), NOV_1, NOV_2)
+    stored = recorder.points[SOLAR]
+    assert stored[max(stored)]["sum"] == pytest.approx(48 * 1.2)
+
+
+@pytest.mark.parametrize("bad_value", ["999.0", "nan", None, ""])
+async def test_bad_value_is_ignored(recorder: FakeRecorder, bad_value: str | None) -> None:
+    hourly: statistics.HourlyEnergy = statistics.defaultdict(lambda: statistics.defaultdict(float))
+    times = [portal_time(datetime(2026, 11, 1, 10, minute, tzinfo=PARIS)) for minute in (0, 5, 10)]
+    statistics._add_day(hourly, {"time": times, "producedEnergy": ["0.1", bad_value, "0.2"]}, NOV_1)
+    assert list(hourly["DE2"].values()) == [pytest.approx(0.3)]
+
+
+async def test_startup_west_of_utc_resumes_on_the_local_day(recorder: FakeRecorder) -> None:
+    """At 21:00 in New York it is already the next day in UTC."""
+    new_york = ZoneInfo("America/New_York")
+    dt_util.set_default_time_zone(new_york)
+    await backfill(datetime(2026, 11, 1, 21, tzinfo=new_york), NOV_1, NOV_1)
+
+    now = datetime(2026, 11, 1, 23, tzinfo=new_york)
+    portal = FakePortal(now)
+    with at(now):
+        await async_backfill_statistics(None, "entry123", "S", portal)
+    assert portal.requested == [NOV_1]
+
+
+@pytest.mark.parametrize(("activation_date", "days"), [(None, 7), (NOV_2, 2)])
+async def test_first_startup_respects_the_activation_date(
+    recorder: FakeRecorder, activation_date: date | None, days: int
+) -> None:
+    now = datetime(2026, 11, 3, 12, tzinfo=PARIS)
+    portal = FakePortal(now)
+    with at(now):
+        await async_backfill_statistics(None, "entry123", "S", portal, activation_date)
+    assert len(portal.requested) == days
+    assert portal.requested[-1] == NOV_3
 
 
 def test_metadata_sets_mean_type_and_unit_class_for_energy_sum_statistics():
@@ -242,183 +250,6 @@ def test_metadata_sets_mean_type_and_unit_class_for_energy_sum_statistics():
         assert meta["unit_class"] == "energy"
         assert meta["has_mean"] is False
         assert meta["has_sum"] is True
-
-
-@pytest.mark.asyncio
-async def test_todays_first_hour_does_not_inherit_previous_days_total():
-    """Regression test for a reported Energy dashboard data-quality bug: the
-    very first hour of the currently-in-progress day appeared to contain an
-    entire previous day's cumulative total (e.g. 19.021 kWh in a single
-    5-minute-old bucket) instead of 0/near-0.
-
-    Fixture: a complete previous day (288 5-minute intervals, calendar-
-    aligned, with meaningful nonzero chargeEnergy deltas spread across it
-    summing to 19.021) immediately followed by a brand new day that has
-    only just started (3 intervals, all effectively zero chargeEnergy).
-    Asserts the new day's first hour is written with a near-zero state and
-    a sum that only reflects genuine carry-over of the running total, never
-    the previous day's total value re-appearing as a single bucket's delta.
-    """
-    hass = FakeHass()
-    client = AsyncMock()
-
-    def ms(dt: datetime) -> int:
-        return int(dt.timestamp() * 1000)
-
-    base_yesterday = datetime(2026, 10, 6, 0, 0, tzinfo=UTC)
-    yesterday_time = [ms(base_yesterday + timedelta(minutes=5 * i)) for i in range(288)]
-    charge_vals = ["0.0"] * 288
-    charge_vals[100] = "9.5"
-    charge_vals[150] = "9.521"
-    assert sum(float(v) for v in charge_vals) == pytest.approx(19.021)
-    yesterday_batch = {
-        "time": yesterday_time,
-        "chargeEnergy": charge_vals,
-        "dischargeEnergy": ["0.04"] * 288,
-        "producedEnergy": ["0.1"] * 288,
-        "consumedEnergy": ["0.1"] * 288,
-        "exportedEnergy": ["0.0"] * 288,
-        "importedEnergy": ["0.0"] * 288,
-    }
-
-    base_today = datetime(2026, 10, 7, 0, 0, tzinfo=UTC)
-    today_time = [ms(base_today + timedelta(minutes=5 * i)) for i in range(3)]
-    today_batch = {
-        "time": today_time,
-        "chargeEnergy": ["0.0", "0.0", "0.0"],
-        "dischargeEnergy": ["0.07", "0.054", "0.061"],
-        "producedEnergy": ["0.0", "0.0", "0.0"],
-        "consumedEnergy": ["0.07", "0.054", "0.061"],
-        "exportedEnergy": ["0.0", "0.0", "0.0"],
-        "importedEnergy": ["0.0", "0.0", "0.0"],
-    }
-
-    client.async_get_power_on_current_day_batch.side_effect = [
-        yesterday_batch,
-        today_batch,
-    ]
-
-    written: dict[str, list] = {}
-
-    def fake_add_external_statistics(hass_arg, metadata, points):
-        written.setdefault(metadata["statistic_id"], []).extend(points)
-
-    with patch(
-        "custom_components.apsystems_cloud_crawler.statistics.get_last_statistics",
-        return_value={},
-    ), patch(
-        "custom_components.apsystems_cloud_crawler.statistics.async_add_external_statistics",
-        side_effect=fake_add_external_statistics,
-    ), patch(
-        "custom_components.apsystems_cloud_crawler.statistics.asyncio.sleep",
-        new_callable=AsyncMock,
-    ):
-        await async_backfill_date_range(
-            hass,
-            "entry123",
-            "My Station",
-            client,
-            date(2026, 10, 6),
-            date(2026, 10, 7),
-            pace_seconds=0,
-        )
-
-    de1_id = _statistic_id("entry123", "DE1")
-    today_midnight = datetime(2026, 10, 7, 0, 0, tzinfo=UTC)
-    todays_points = [p for p in written[de1_id] if p["start"] >= today_midnight]
-    assert len(todays_points) == 1, "today's partial first hour should be a single point"
-    assert todays_points[0]["state"] == pytest.approx(0.0)
-    # The running sum must correctly carry the full previous day's total
-    # forward (19.021), but as *sum*, never as today's bucket *state*.
-    assert todays_points[0]["sum"] == pytest.approx(19.021)
-
-
-@pytest.mark.asyncio
-async def test_build_day_statistics_drops_implausible_interval_delta():
-    """A single interval delta far beyond any plausible residential/C&I
-    system's output (see MAX_PLAUSIBLE_INTERVAL_KWH) is dropped and logged
-    rather than trusted, so a glitched/malformed portal response can't
-    silently inject a huge spike into the Energy dashboard."""
-    from custom_components.apsystems_cloud_crawler.statistics import _build_day_statistics
-
-    hour = datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
-    times = [int((hour + timedelta(minutes=5 * i)).timestamp() * 1000) for i in range(3)]
-    batch = {
-        "time": times,
-        "chargeEnergy": ["0.1", "999.0", "0.2"],  # 999.0 is implausible
-        "dischargeEnergy": ["0.1"] * 3,
-        "producedEnergy": ["0.1"] * 3,
-        "consumedEnergy": ["0.1"] * 3,
-        "exportedEnergy": ["0.1"] * 3,
-        "importedEnergy": ["0.1"] * 3,
-    }
-
-    points, running_sum = _build_day_statistics(batch, "DE1", running_sum=0.0)
-
-    assert len(points) == 1
-    # Only the two plausible deltas (0.1 + 0.2) should be counted; the
-    # implausible 999.0 must be dropped entirely.
-    assert points[0]["state"] == pytest.approx(0.3)
-    assert running_sum == pytest.approx(0.3)
-
-
-@pytest.mark.asyncio
-async def test_force_backfills_older_range_after_newer_data_already_written():
-    """Regression test for a real bug found while investigating the
-    above-mentioned spike report: without ``force``, requesting a manual
-    backfill for a date range entirely *older* than an already-known
-    (more recent) statistic point silently writes zero points for every
-    key - every hour in the requested range compares as "already covered"
-    against the newer last-known point and is skipped, even though the
-    user explicitly asked for that older data. ``force=True`` must make
-    this range actually get written."""
-    hass = FakeHass()
-    client = AsyncMock()
-    client.async_get_power_on_current_day_batch.return_value = _make_batch(1.0)
-
-    # Simulate automatic backfill already having written a recent point
-    # (e.g. from today), long after the older range being requested below.
-    recent_end = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
-
-    def fake_get_last_statistics(hass_arg, count, stat_id, convert, types):
-        return {stat_id: [{"end": recent_end.timestamp(), "sum": 50.0, "state": 1.0}]}
-
-    with patch(
-        "custom_components.apsystems_cloud_crawler.statistics.get_last_statistics",
-        side_effect=fake_get_last_statistics,
-    ), patch(
-        "custom_components.apsystems_cloud_crawler.statistics.async_add_external_statistics"
-    ) as mock_add_stats, patch(
-        "custom_components.apsystems_cloud_crawler.statistics.asyncio.sleep",
-        new_callable=AsyncMock,
-    ):
-        # Without force: writes nothing (the bug).
-        results_no_force = await async_backfill_date_range(
-            hass,
-            "entry123",
-            "My Station",
-            client,
-            date(2026, 1, 1),
-            date(2026, 1, 1),
-            pace_seconds=0,
-            force=False,
-        )
-        assert all(days == 0 for days in results_no_force.values())
-        mock_add_stats.assert_not_called()
-
-        # With force: the older range is actually (re)written.
-        results_force = await async_backfill_date_range(
-            hass,
-            "entry123",
-            "My Station",
-            client,
-            date(2026, 1, 1),
-            date(2026, 1, 1),
-            pace_seconds=0,
-            force=True,
-        )
-        assert all(days == 1 for days in results_force.values())
-        assert mock_add_stats.call_count == len(DAILY_ENERGY_SENSORS)
 
 
 def test_statistic_id_is_always_valid_per_ha_rule():
@@ -445,4 +276,3 @@ def test_statistic_id_is_always_valid_per_ha_rule():
                 f"generated statistic_id {statistic_id!r} for entry_id "
                 f"{entry_id!r} is invalid per HA's own validator"
             )
-

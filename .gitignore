@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 .DS_Store
+
+# Real portal login for tests/test_integration_live.py
+tests/live_credentials.json

@@ -38,20 +38,28 @@ MIN_SCAN_INTERVAL = 30
 # than the main 60s coordinator cycle to reduce load on the portal.
 SLOW_POLL_INTERVAL = timedelta(minutes=5)
 
+# The day the plant was activated on the portal. The backfill never asks for
+# earlier days, because the portal has nothing to return for them.
+CONF_ACTIVATION_DATE = "activation_date"
+
 CONF_ENABLE_GENERATOR_SENSORS = "enable_generator_sensors"
 DEFAULT_ENABLE_GENERATOR_SENSORS = False
 
 DEFAULT_UPDATE_INTERVAL = timedelta(seconds=DEFAULT_SCAN_INTERVAL)
 
 # Backfill: how many days back to look for gaps in external statistics on
-# startup. The EMA portal's retention for past dates is unverified; the
-# backfill loop stops as soon as a day returns no usable data.
+# startup. Use the backfill service for older days.
 BACKFILL_MAX_DAYS = 7
+
+# An hour is stored once this much time has passed since it started: the hour
+# itself, plus 15 minutes for the inverter's last values to reach the portal.
+BACKFILL_COMPLETE_AFTER = timedelta(minutes=75)
 
 # Manual backfill service (apsystems_cloud_crawler.backfill): a hard safety cap on how
 # many days a single service call may request, to avoid an accidental
 # multi-year range hammering the portal. Per-day requests are additionally
-# paced (see MANUAL_BACKFILL_PACE_SECONDS) regardless of range length.
+# paced (see MANUAL_BACKFILL_PACE_SECONDS) regardless of range length. Does not
+# apply once the plant's activation date is set, since that limits the range.
 MANUAL_BACKFILL_MAX_DAYS = 400
 MANUAL_BACKFILL_PACE_SECONDS = 1.0
 
@@ -122,24 +130,18 @@ LIFETIME_ENERGY_SENSORS: dict[str, dict[str, str]] = {
     },
 }
 
-# Fail-safe for the lifetime energy tracker: if a same-day decrease (one
-# that does NOT coincide with the portal's self-reported date advancing,
-# i.e. doesn't look like a genuine rollover) persists for this long, accept
-# the lower reading as the new baseline anyway so a sensor can't get stuck
-# forever withholding further accumulation over what was possibly just an
-# unusually long glitch. Worst case this discards a small, bounded amount
-# of real growth - it can never cause a double-count.
-LIFETIME_SUSPICIOUS_HOLD_TIMEOUT = timedelta(minutes=15)
+# How long a daily counter must stay low before a drop is accepted as a reset
+# (see hold_drop.py). The longest false return seen so far was 4 minutes.
+DROP_HOLD_TIME = timedelta(minutes=10)
+
+# A counter below this share of its previous value was reset. A smaller drop is
+# a correction by the portal (see lifetime_energy.py).
+RESET_RATIO = 0.9
 
 # --- Daily counter rollover diagnostics (see daily_energy_monitor.py) ---
 #
-# NOTE: values are never withheld/altered based on these - HA's own
-# `total_increasing` state class already does the right thing when a
-# daily-resetting counter decreases (it starts a fresh accumulation
-# baseline from the new, lower value), so a clean flush-to-(near)-zero at
-# day rollover needs no special handling here. These constants only tune
-# the diagnostic logging that helps tell a genuine rollover apart from an
-# unexpected/inconsistent decrease worth investigating.
+# NOTE: these constants only tune the diagnostic logging. Short-lived drops
+# are kept away from the sensors separately, see DROP_HOLD_TIME above.
 #
 # A day that has genuinely just rolled over has few (if any)
 # getSystemPowerOnCurrentDayBatch 5-minute-interval entries so far. 12
