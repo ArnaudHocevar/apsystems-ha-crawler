@@ -273,10 +273,11 @@ On startup, the integration checks the last known timestamp for each of
 these six external statistics and, if there's a gap (e.g. first install, or
 Home Assistant was offline), fetches up to 7 days of history from the
 portal (5-minute intervals aggregated into hourly points, as above) to fill
-it in. If the portal returns no usable data
-for a given day (its retention window for historical data is not publicly
-documented), the backward backfill loop simply stops early rather than
-erroring.
+it in. Days without portal data are skipped, and the current hour is added
+once it is complete.
+
+The portal reports the plant's local time, and the integration assumes that
+Home Assistant uses the same time zone.
 
 ### Manual backfill service (`apsystems_cloud_crawler.backfill`)
 
@@ -306,32 +307,31 @@ Notes:
 * It fetches one day's data at a time (shared across all six counters, not
   once per counter) and pauses briefly between days so a long range
   doesn't hammer the portal.
-* A day with no usable response (outside the portal's retention window) is
-  logged as a warning and skipped; the rest of the requested range still
-  runs.
-* A single call is capped at 400 days to avoid an unbounded, accidental
-  multi-year request; split a longer range into multiple calls if needed.
-* **`force` option**: by default, the service only writes *new* hours
-  that aren't already covered by a previously-written statistic point for
-  that counter — requesting a range that's entirely older than the most
-  recent point already on file is a silent no-op (nothing to resume into).
-  Turn on `force: true` to actually (re)write such a range — use it to (a)
-  fill in older history discovered *after* a more recent backfill already
-  ran, or (b) self-heal a statistic point you suspect was written
-  incorrectly by an older version of this integration (e.g. after
-  upgrading to a release that fixes a backfill bug — the fix only applies
-  to newly-written points, never retroactively corrects what's already in
-  the database). Forcing causes a one-time cumulative-total discontinuity
-  at the edge of the overwritten range; the hourly energy values
-  themselves (what the Energy dashboard's bars show) are unaffected.
-  ```yaml
-  action: apsystems_cloud_crawler.backfill
-  data:
-    config_entry_id: <your config entry id>
-    start_date: "2026-10-07"
-    end_date: "2026-10-07"
-    force: true
-  ```
+* A day without portal data is logged as a warning and skipped. If the
+  download fails, nothing is written or deleted.
+* A single call is limited to 400 days, unless the plant activation date is
+  set in the options.
+* Without `rebuild`, only hours after the last stored one are written.
+
+#### Rebuilding the history
+
+`rebuild: true` deletes all backfilled history and writes it again from
+`start_date` up to today. Use it:
+
+* **once after updating from version 0.1.0**, which stored the history several
+  hours off (7 hours too early in France in winter);
+* to add days from before the history already stored.
+
+History from before `start_date` is lost, so use the plant's activation date to
+get everything. This takes a little over one second per day.
+
+```yaml
+action: apsystems_cloud_crawler.backfill
+data:
+  config_entry_id: <your config entry id>
+  start_date: "2026-01-01"
+  rebuild: true
+```
 
 ### Known limitations
 

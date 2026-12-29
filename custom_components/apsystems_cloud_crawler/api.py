@@ -271,8 +271,8 @@ class ApsystemsCloudCrawlerClient:
         """Fetch the 5-minute resolution time series for ``day`` (format yyyyMMdd).
 
         Returns ``None`` if the response is not usable JSON (e.g. the date is
-        outside the portal's retention window), so callers can stop a
-        backward backfill loop gracefully instead of raising.
+        before the plant was activated), so callers can skip that day
+        instead of failing.
 
         Note on array semantics (confirmed against the live portal): the
         ``energy``/``chargeEnergy``/``dischargeEnergy``/``producedEnergy``/
@@ -290,7 +290,7 @@ class ApsystemsCloudCrawlerClient:
         try:
             return _parse_json(text, self._endpoint_power_on_current_day_batch)
         except ApsystemsCloudCrawlerError:
-            _LOGGER.debug("No usable data for day %s (likely outside retention)", day)
+            _LOGGER.debug("No usable data for day %s (likely before the plant was activated)", day)
             return None
 
 

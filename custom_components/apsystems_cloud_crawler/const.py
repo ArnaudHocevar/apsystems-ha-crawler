@@ -48,14 +48,18 @@ DEFAULT_ENABLE_GENERATOR_SENSORS = False
 DEFAULT_UPDATE_INTERVAL = timedelta(seconds=DEFAULT_SCAN_INTERVAL)
 
 # Backfill: how many days back to look for gaps in external statistics on
-# startup. The EMA portal's retention for past dates is unverified; the
-# backfill loop stops as soon as a day returns no usable data.
+# startup. Use the backfill service for older days.
 BACKFILL_MAX_DAYS = 7
+
+# An hour is stored once this much time has passed since it started: the hour
+# itself, plus 15 minutes for the inverter's last values to reach the portal.
+BACKFILL_COMPLETE_AFTER = timedelta(minutes=75)
 
 # Manual backfill service (apsystems_cloud_crawler.backfill): a hard safety cap on how
 # many days a single service call may request, to avoid an accidental
 # multi-year range hammering the portal. Per-day requests are additionally
-# paced (see MANUAL_BACKFILL_PACE_SECONDS) regardless of range length.
+# paced (see MANUAL_BACKFILL_PACE_SECONDS) regardless of range length. Does not
+# apply once the plant's activation date is set, since that limits the range.
 MANUAL_BACKFILL_MAX_DAYS = 400
 MANUAL_BACKFILL_PACE_SECONDS = 1.0
 

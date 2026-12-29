@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import aiohttp
 import pytest
 
 from custom_components.apsystems_cloud_crawler.api import ApsystemsCloudCrawlerClient
+from custom_components.apsystems_cloud_crawler.statistics import _hour_start
 
 CREDENTIALS_FILE = Path(__file__).parent / "live_credentials.json"
 
@@ -74,8 +76,9 @@ async def test_live_login_and_endpoints() -> None:
             generator_realtime = await client.async_get_generator_realtime(ecu_dev_id)
             print("generator_realtime:", generator_realtime)
 
-        from datetime import datetime
-
-        today_str = datetime.now().astimezone().strftime("%Y%m%d")
-        batch = await client.async_get_power_on_current_day_batch(today_str)
-        print("power_on_current_day_batch keys:", list(batch.keys()) if batch else None)
+        # Raises ValueError if the portal does not encode local time as UTC+8.
+        yesterday = datetime.now().astimezone().date() - timedelta(days=1)
+        batch = await client.async_get_power_on_current_day_batch(f"{yesterday:%Y%m%d}")
+        assert batch is not None
+        hours = [_hour_start(ts_millis, yesterday) for ts_millis in batch["time"]]
+        print("yesterday's portal data covers", hours[0], "to", hours[-1])
