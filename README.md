@@ -365,19 +365,17 @@ run in any normal test invocation / CI.
 There is also `tests/test_integration_live.py`, marked
 `@pytest.mark.integration` and **skipped by default** (it never runs in a
 plain `pytest tests/` invocation or CI). It exercises the full login
-handshake and all portal endpoints against the real EMA site using a
-development/test account. To run it, opt in explicitly:
+handshake and all portal endpoints against the real EMA site. It needs a real
+login, read from a file that git ignores:
 
 ```bash
+cp tests/live_credentials.sample.json tests/live_credentials.json
+# fill in your username and password in tests/live_credentials.json
 RUN_APSYSTEMS_INTEGRATION_TEST=1 pytest tests/test_integration_live.py -v -s
 ```
 
-The credentials in that file are for a throwaway development/test account
-only, intentionally kept there (and nowhere else in the codebase) so this
-one manual validation path is reproducible; **a real user always supplies
-their own credentials through the Config Flow UI** and nothing in normal
-integration code paths ever reads from that file or an environment
-variable for credentials.
+Never put a real login in a file that git tracks. The "Secret scan" workflow
+checks every commit for passwords, tokens and keys, and fails if it finds one.
 
 ## License
 

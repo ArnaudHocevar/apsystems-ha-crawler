@@ -9,23 +9,22 @@ Run it manually with:
 
     RUN_APSYSTEMS_INTEGRATION_TEST=1 pytest tests/test_integration_live.py -v -s
 
-The credentials below are a test/development account provided for this
-project only. A real end user must supply their OWN username/password via
-the integration's Config Flow; this script/test is for manual validation
-during development only and must never be used as a template for storing
-real user credentials in source control.
+The login is read from ``tests/live_credentials.json``, which git ignores.
+To create it, copy ``tests/live_credentials.sample.json`` and fill it in.
+Never write a real login in a file that git tracks.
 """
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 
 import aiohttp
 import pytest
 
 from custom_components.apsystems_cloud_crawler.api import ApsystemsCloudCrawlerClient
 
-TEST_USERNAME = "Hocevar arnaud"
-TEST_PASSWORD = "f$SMS6QL*oYqrP"
+CREDENTIALS_FILE = Path(__file__).parent / "live_credentials.json"
 
 pytestmark = pytest.mark.integration
 
@@ -39,9 +38,13 @@ requires_live_env = pytest.mark.skipif(
 
 
 @requires_live_env
-async def test_live_login_and_endpoints():
+async def test_live_login_and_endpoints() -> None:
+    if not CREDENTIALS_FILE.exists():
+        pytest.fail(f"{CREDENTIALS_FILE} is missing, see the top of this test file")
+    login: dict[str, str] = json.loads(CREDENTIALS_FILE.read_text(encoding="utf-8"))
+
     async with aiohttp.ClientSession() as session:
-        client = ApsystemsCloudCrawlerClient(session, TEST_USERNAME, TEST_PASSWORD)
+        client = ApsystemsCloudCrawlerClient(session, login["username"], login["password"])
 
         await client.async_login()
 
@@ -63,9 +66,7 @@ async def test_live_login_and_endpoints():
         system_strategy = await client.async_get_system_strategy()
         print("system_strategy:", system_strategy)
 
-        import json as _json
-
-        abd = _json.loads(control_info.get("ABD") or "[]")
+        abd = json.loads(control_info.get("ABD") or "[]")
         if abd:
             ecu_dev_id = abd[0]["ABID"]
             generator_data = await client.async_get_generator_data(ecu_dev_id)
