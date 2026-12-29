@@ -10,6 +10,20 @@
         "data_description": {
           "base_url": "Base URL of the APsystems cloud portal, if not the default EMA portal (e.g. a region-specific or white-labelled deployment)."
         }
+      },
+      "reconfigure": {
+        "title": "Change the password",
+        "description": "Enter the current portal password of {username}. Your sensors and history are kept.",
+        "data": {
+          "password": "Password"
+        }
+      },
+      "reauth_confirm": {
+        "title": "The portal refused the login",
+        "description": "If you changed the portal password of {username}, enter the new one. Your sensors and history are kept.",
+        "data": {
+          "password": "Password"
+        }
       }
     },
     "error": {
@@ -18,7 +32,9 @@
       "unknown": "Unexpected error."
     },
     "abort": {
-      "already_configured": "This account is already configured."
+      "already_configured": "This account is already configured.",
+      "reauth_successful": "The password was updated.",
+      "reconfigure_successful": "The password was updated."
     }
   },
   "options": {

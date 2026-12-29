@@ -99,8 +99,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "client": client,
     }
 
-    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
-
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     # Backfill external statistics for the daily energy counters. This is a
@@ -179,11 +177,6 @@ def _async_register_backfill_service(hass: HomeAssistant) -> None:
     hass.services.async_register(
         DOMAIN, SERVICE_BACKFILL, _async_handle_backfill, schema=BACKFILL_SERVICE_SCHEMA
     )
-
-
-async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Handle options update (e.g. scan_interval change) by reloading the entry."""
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

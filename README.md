@@ -67,8 +67,18 @@ configuration.
   region-specific or white-labelled portal) that mirrors the same dashboard
   API; most users should leave it at the default.
 
-Credentials are stored in the config entry (Home Assistant's standard
-encrypted storage), the same as any other cloud-polling integration.
+Credentials are stored in Home Assistant's own configuration storage, as for
+any other integration. That storage is **not encrypted**, so protect your
+Home Assistant files and backups.
+
+### Changing the password
+
+After changing your password on the portal, open the integration's three-dot
+menu and choose **Reconfigure**. If the portal refuses the stored password,
+Home Assistant also asks for the new one by itself. The new password is saved
+only once the portal accepts it. Sensors and history are kept.
+
+To use another portal account, add the integration again.
 
 ### Options
 
