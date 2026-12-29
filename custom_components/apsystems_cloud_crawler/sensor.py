@@ -4,8 +4,12 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
 
+import homeassistant.util.dt as dt_util
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
@@ -21,13 +25,15 @@ from homeassistant.const import (
     UnitOfPower,
     UnitOfTemperature,
 )
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.typing import StateType
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import CONF_ENABLE_GENERATOR_SENSORS, DAILY_ENERGY_SENSORS, DOMAIN, MANUFACTURER, MODEL
 from .coordinator import ApsystemsCloudCrawlerCoordinator
+from .hold_drop import HeldCounter, hold_drop
 from .lifetime_energy import create_lifetime_energy_sensors
 from .models import CloudCrawlerData
 
@@ -38,12 +44,12 @@ _LOGGER = logging.getLogger(__name__)
 class ApsystemsCloudCrawlerSensorDescription(SensorEntityDescription):
     """Describes an APSystems Cloud Crawler sensor entity."""
 
-    value_fn: Callable[[CloudCrawlerData], object] = lambda data: None
-    extra_attrs_fn: Callable[[CloudCrawlerData], dict] | None = None
+    value_fn: Callable[[CloudCrawlerData], StateType | datetime] = lambda data: None
+    extra_attrs_fn: Callable[[CloudCrawlerData], dict[str, Any]] | None = None
 
 
-def _storage_status_attrs(data: CloudCrawlerData) -> dict:
-    attrs: dict = {}
+def _storage_status_attrs(data: CloudCrawlerData) -> dict[str, Any]:
+    attrs: dict[str, Any] = {}
     if data.abd:
         # Only ever expose the first battery pack entry for now; multi-pack
         # accounts are not supported in v1 (see models.py parse_control_info).
@@ -228,9 +234,9 @@ GENERATOR_SENSOR_DESCRIPTIONS: tuple[ApsystemsCloudCrawlerSensorDescription, ...
     ),
 )
 
-# The six daily-resetting energy counters (DE0-DE5). These are plain,
-# ordinary total_increasing sensors; HA's recorder handles the midnight
-# reset natively. The integration does NOT add these to the Energy
+# The six daily-resetting energy counters (DE0-DE5). HA's recorder handles
+# the midnight reset of a total_increasing sensor; ApsystemsDailyEnergySensor
+# makes sure it only sees one reset per day. The integration does NOT add these to the Energy
 # dashboard automatically - the user picks which entities to use there
 # themselves. See statistics.py for the separate, integration-owned
 # external-statistics backfill that complements (but never replaces or
@@ -243,7 +249,6 @@ DAILY_ENERGY_DESCRIPTIONS: tuple[ApsystemsCloudCrawlerSensorDescription, ...] = 
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
-        value_fn=lambda data, attr=meta["key"]: getattr(data, attr),
     )
     for meta in DAILY_ENERGY_SENSORS.values()
 )
@@ -255,13 +260,17 @@ async def async_setup_entry(
     """Set up APSystems Cloud Crawler sensors from a config entry."""
     coordinator: ApsystemsCloudCrawlerCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
 
-    descriptions = list(SENSOR_DESCRIPTIONS) + list(DAILY_ENERGY_DESCRIPTIONS)
+    descriptions = list(SENSOR_DESCRIPTIONS)
     if entry.options.get(CONF_ENABLE_GENERATOR_SENSORS, False):
         descriptions.extend(GENERATOR_SENSOR_DESCRIPTIONS)
 
-    entities = [
+    entities: list[SensorEntity] = [
         ApsystemsCloudCrawlerSensor(coordinator, entry, description) for description in descriptions
     ]
+    entities.extend(
+        ApsystemsDailyEnergySensor(coordinator, entry, description)
+        for description in DAILY_ENERGY_DESCRIPTIONS
+    )
     entities.extend(create_lifetime_energy_sensors(coordinator, entry))
     async_add_entities(entities)
 
@@ -291,13 +300,40 @@ class ApsystemsCloudCrawlerSensor(
         )
 
     @property
-    def native_value(self):
+    def native_value(self) -> StateType | datetime:
         if self.coordinator.data is None:
             return None
         return self.entity_description.value_fn(self.coordinator.data)
 
     @property
-    def extra_state_attributes(self) -> dict | None:
+    def extra_state_attributes(self) -> dict[str, Any] | None:
         if self.coordinator.data is None or self.entity_description.extra_attrs_fn is None:
             return None
         return self.entity_description.extra_attrs_fn(self.coordinator.data)
+
+
+class ApsystemsDailyEnergySensor(ApsystemsCloudCrawlerSensor, RestoreSensor):
+    """A daily energy counter that ignores short-lived drops (see hold_drop.py)."""
+
+    _counter = HeldCounter()
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last value, in case of a restart during a false reset."""
+        await super().async_added_to_hass()
+        restored = await self.async_get_last_sensor_data()
+        if restored is not None and isinstance(restored.native_value, int | float):
+            self._counter = HeldCounter(restored.native_value)
+        self._read_counter()
+
+    @property
+    def native_value(self) -> float | None:
+        return self._counter.value
+
+    def _read_counter(self) -> None:
+        reading: float | None = getattr(self.coordinator.data, self.entity_description.key)
+        self._counter = hold_drop(self._counter, reading, dt_util.utcnow())
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._read_counter()
+        super()._handle_coordinator_update()

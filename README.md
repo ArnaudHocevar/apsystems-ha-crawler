@@ -120,26 +120,20 @@ when the portal starts a new accumulation period. **This integration never
 adds these sensors to your Energy dashboard configuration for you** — add
 whichever ones you want yourself under **Settings → Dashboards → Energy**.
 
-> **Prefer the "Lifetime" companion sensors below for your Energy
-> dashboard sources.** A sensor that never resets avoids a subtle failure
-> mode of these daily ones: if Home Assistant samples a counter right
-> before the portal's own day rollover lands, the Energy dashboard's
-> day-boundary value can be yesterday's stale peak instead of the new
-> day's near-zero baseline, skewing that day's figures. See "Daily
-> rollover diagnostics" below for the full explanation, and "Sensors —
-> lifetime" for what each counter's never-resetting equivalent is called.
+#### Midnight reset
+
+Just after midnight the portal can reset these counters, return yesterday's
+totals for a few minutes, and then reset them again. Home Assistant would
+count the returning totals as new energy. To prevent this, a counter that
+drops keeps its previous value until the drop has lasted 10 minutes.
+
+As a result, the "Today" sensors go back to zero about 10 to 15 minutes after
+midnight. This does not affect the Energy dashboard. The lifetime sensors
+below use the same rule, so either kind can be used as an energy source.
 
 #### Daily rollover diagnostics
 
-Home Assistant's `total_increasing` state class is designed to handle a
-counter decreasing: when a lower reading is seen, the recorder starts a
-fresh accumulation baseline from that point instead of treating it as a
-drop in usage. That is exactly what should happen when the portal rolls
-over to a new day (flush to 0, or near it), so **this integration does
-not withhold, rewrite, or otherwise filter any of these six values** —
-whatever the portal reports is what gets published, every poll.
-
-What this integration does add is diagnostic logging. The portal's own
+The integration logs every drop that the portal reports. The portal's own
 day boundary is not guaranteed to land on Home Assistant's local midnight
 (e.g. the portal may roll over on a UTC day boundary while HA runs in
 CET), and it has occasionally been observed to report a transient,
@@ -199,17 +193,15 @@ Energy dashboard ever looks skewed around day boundaries.
 The portal only reports a genuine, never-resetting lifetime total for
 solar production and consumption. For the other four daily counters
 (battery charge/discharge, grid import/export) this integration
-reconstructs an equivalent itself: each ~60s poll, it adds the counter's
-positive delta since the last poll onto a running total that is restored
-across Home Assistant restarts and never reset. A decrease is never
-simply subtracted — it is checked against the portal's own self-reported
-`lastReportTime` date (the same signal used by the diagnostics above): if
-that date advanced, the drop is treated as a genuine rollover and the new
-day's progress-so-far is folded in; if it didn't, the drop is held as a
-suspected glitch (so a same-poll recovery isn't double-counted) and only
-force-accepted as a new baseline if it persists for more than 15 minutes
-straight. This logic only ever adds to its own independent sensors — it
-never reads back or alters the daily counters above.
+reconstructs an equivalent itself. On each poll it adds what the counter
+gained to a running total, which is kept across Home Assistant restarts.
+When the counter drops for more than 10 minutes, the new day has started and
+the counter's full new value is added, so no energy is lost. A drop of less
+than 10% is treated as a correction by the portal and adds nothing.
+
+One limit remains: if Home Assistant is stopped over midnight and the new
+day's counter is already higher than the last value it saw, only the
+difference is added.
 
 ### Binary sensors
 

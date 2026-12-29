@@ -122,24 +122,18 @@ LIFETIME_ENERGY_SENSORS: dict[str, dict[str, str]] = {
     },
 }
 
-# Fail-safe for the lifetime energy tracker: if a same-day decrease (one
-# that does NOT coincide with the portal's self-reported date advancing,
-# i.e. doesn't look like a genuine rollover) persists for this long, accept
-# the lower reading as the new baseline anyway so a sensor can't get stuck
-# forever withholding further accumulation over what was possibly just an
-# unusually long glitch. Worst case this discards a small, bounded amount
-# of real growth - it can never cause a double-count.
-LIFETIME_SUSPICIOUS_HOLD_TIMEOUT = timedelta(minutes=15)
+# How long a daily counter must stay low before a drop is accepted as a reset
+# (see hold_drop.py). The longest false return seen so far was 4 minutes.
+DROP_HOLD_TIME = timedelta(minutes=10)
+
+# A counter below this share of its previous value was reset. A smaller drop is
+# a correction by the portal (see lifetime_energy.py).
+RESET_RATIO = 0.9
 
 # --- Daily counter rollover diagnostics (see daily_energy_monitor.py) ---
 #
-# NOTE: values are never withheld/altered based on these - HA's own
-# `total_increasing` state class already does the right thing when a
-# daily-resetting counter decreases (it starts a fresh accumulation
-# baseline from the new, lower value), so a clean flush-to-(near)-zero at
-# day rollover needs no special handling here. These constants only tune
-# the diagnostic logging that helps tell a genuine rollover apart from an
-# unexpected/inconsistent decrease worth investigating.
+# NOTE: these constants only tune the diagnostic logging. Short-lived drops
+# are kept away from the sensors separately, see DROP_HOLD_TIME above.
 #
 # A day that has genuinely just rolled over has few (if any)
 # getSystemPowerOnCurrentDayBatch 5-minute-interval entries so far. 12
