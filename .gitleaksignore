@@ -1,0 +1,4 @@
+# Known findings that the secret scan must not report again.
+# EMA portal password published on 2026-10-07. It stays in the git history,
+# so it must be changed on the portal.
+b59dacf1582c80e4bf6283c10b29366303940f06:tests/test_integration_live.py:hardcoded-password:28
