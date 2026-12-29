@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -49,17 +50,17 @@ class ApsystemsCloudCrawlerCoordinator(DataUpdateCoordinator[CloudCrawlerData]):
         self.client = client
         self._logged_in = False
 
-        self._strategy_info_raw: dict | None = None
-        self._system_strategy_raw: dict | None = None
+        self._strategy_info_raw: dict[str, Any] | None = None
+        self._system_strategy_raw: dict[str, Any] | None = None
         self._last_strategy_poll: datetime | None = None
 
-        self._generator_data_raw: dict | None = None
-        self._generator_realtime_raw: dict | None = None
+        self._generator_data_raw: dict[str, Any] | None = None
+        self._generator_realtime_raw: dict[str, Any] | None = None
         self._last_generator_poll: datetime | None = None
 
         self._daily_energy_guard = DailyEnergyRolloverMonitor()
 
-    async def _async_fetch_live(self) -> tuple[dict, dict, dict]:
+    async def _async_fetch_live(self) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         control_info_raw = await self.client.async_get_control_info()
         storage_summary_raw = await self.client.async_get_storage_summary()
         dashboard_summary_raw = await self.client.async_get_dashboard_summary()
@@ -94,7 +95,7 @@ class ApsystemsCloudCrawlerCoordinator(DataUpdateCoordinator[CloudCrawlerData]):
         self._last_generator_poll = now
 
     async def _async_observe_daily_energy(
-        self, data: CloudCrawlerData, control_info_raw: dict
+        self, data: CloudCrawlerData, control_info_raw: dict[str, Any]
     ) -> None:
         """Feed the six daily energy counters through the diagnostic monitor.
 

@@ -11,7 +11,7 @@ import logging
 import re
 from datetime import datetime
 from http.cookies import SimpleCookie
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 import yarl
@@ -296,7 +296,7 @@ class ApsystemsCloudCrawlerClient:
 
 def _parse_json(text: str, source: str) -> dict[str, Any]:
     try:
-        return json.loads(text)
+        return cast(dict[str, Any], json.loads(text))
     except (json.JSONDecodeError, TypeError) as err:
         raise ApsystemsCloudCrawlerError(
             f"Unexpected non-JSON response from {source}: {err}"

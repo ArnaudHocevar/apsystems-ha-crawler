@@ -45,7 +45,7 @@ import asyncio
 import logging
 import re
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from homeassistant.components.recorder.models import (
     StatisticData,
@@ -131,14 +131,15 @@ async def _async_get_last_stat(
     hass: HomeAssistant, statistic_id: str
 ) -> tuple[datetime, float] | None:
     """Return the (end time, cumulative sum) of the most recent known statistic point."""
+    types: set[Literal["last_reset", "max", "mean", "min", "state", "sum"]] = {"sum", "state"}
     result = await hass.async_add_executor_job(
-        get_last_statistics, hass, 1, statistic_id, True, {"sum", "state"}
+        get_last_statistics, hass, 1, statistic_id, True, types
     )
     stats = result.get(statistic_id)
     if not stats:
         return None
     end_time = datetime.fromtimestamp(stats[0]["end"], tz=UTC)
-    return end_time, float(stats[0]["sum"])
+    return end_time, stats[0]["sum"] or 0.0
 
 
 def _build_day_statistics(

@@ -355,6 +355,9 @@ pip install homeassistant  # custom_components/apsystems_cloud_crawler/__init__.
 pytest tests/ -q
 ```
 
+`ruff check .` and `mypy` must also pass. Type checking is strict (see
+`mypy.ini`).
+
 The crypto (RSA/AES login payload construction, including the tricky
 double-URL-encoding quirk described in the inline comments of
 `crypto.py`), the JSON-parsing/data-model logic, and a couple of
